@@ -18,6 +18,7 @@ local uv = vim.uv or vim.loop
 ---@field pendingRequests table<number, function> Pending request callbacks
 ---@field currentStack table|nil Current stack trace
 ---@field currentStackFrameId number Currently selected stack frame ID
+---@field stoppedGeneration number Incremented whenever stopped-frame state changes
 ---@field variableContainers table<number, table> Variable containers by reference
 ---@field heartbeatTimer userdata|nil Heartbeat timer (uv_timer_t)
 ---@field timeoutTimer userdata|nil Receive timeout timer (uv_timer_t)
@@ -68,15 +69,17 @@ local function startHeartbeat()
 end
 
 ---Stop timers
-local function stopTimers()
-	if session then
-		if session.heartbeatTimer then
-			session.heartbeatTimer:stop()
-			session.heartbeatTimer:close()
+---@param sess table|nil
+local function stopTimers(sess)
+	sess = sess or session
+	if sess then
+		if sess.heartbeatTimer then
+			sess.heartbeatTimer:stop()
+			sess.heartbeatTimer:close()
 		end
-		if session.timeoutTimer then
-			session.timeoutTimer:stop()
-			session.timeoutTimer:close()
+		if sess.timeoutTimer then
+			sess.timeoutTimer:stop()
+			sess.timeoutTimer:close()
 		end
 	end
 end
@@ -88,6 +91,26 @@ local function sendDapEvent(event, body)
 	if session and session.onEvent then
 		session.onEvent(event, body)
 	end
+end
+
+---Clear state that is only valid while execution is stopped
+local function clearStoppedState()
+	if session then
+		session.currentStack = nil
+		session.currentStackFrameId = -1
+		session.variableContainers = {}
+		session.pendingRequests = {}
+		session.stoppedGeneration = (session.stoppedGeneration or 0) + 1
+	end
+end
+
+---@param breakpoint number|table
+---@return number
+local function getBreakpointLine(breakpoint)
+	if type(breakpoint) == "table" then
+		return breakpoint.line
+	end
+	return breakpoint
 end
 
 ---Handle incoming message
@@ -125,8 +148,11 @@ local function handleMessage(header, payload)
 			execSpace = data.execSpace,
 			frames = data.stackFrames,
 		}
+		session.stoppedGeneration = (session.stoppedGeneration or 0) + 1
 		if #data.stackFrames > 0 then
 			session.currentStackFrameId = data.stackFrames[1].id
+		else
+			session.currentStackFrameId = -1
 		end
 		-- Clear variable containers on new stack
 		session.variableContainers = {}
@@ -219,6 +245,7 @@ function M.connect(host, port, callback)
 			pendingRequests = {},
 			currentStack = nil,
 			currentStackFrameId = -1,
+			stoppedGeneration = 0,
 			variableContainers = {},
 			heartbeatTimer = uv.new_timer(),
 			timeoutTimer = uv.new_timer(),
@@ -288,8 +315,9 @@ function M.disconnect()
 
 	local sess = session
 	session = nil
+	sess.pendingRequests = {}
 
-	stopTimers()
+	stopTimers(sess)
 
 	if sess.socket then
 		sess.socket:read_stop()
@@ -372,10 +400,10 @@ function M.setBreakpoints(filePath, lines)
 
 	-- Return verified breakpoints
 	local result = {}
-	for _, line in ipairs(lines) do
+	for _, breakpoint in ipairs(lines) do
 		table.insert(result, {
 			verified = true,
-			line = line,
+			line = getBreakpointLine(breakpoint),
 		})
 	end
 
@@ -388,6 +416,7 @@ function M.continue()
 		return
 	end
 	send(protocol.createContinue())
+	clearStoppedState()
 	sendDapEvent("continued", { threadId = 1, allThreadsContinued = true })
 end
 
@@ -397,6 +426,7 @@ function M.next()
 		return
 	end
 	send(protocol.createStepOver())
+	clearStoppedState()
 	sendDapEvent("continued", { threadId = 1, allThreadsContinued = true })
 end
 
@@ -406,6 +436,7 @@ function M.stepIn()
 		return
 	end
 	send(protocol.createStepInto())
+	clearStoppedState()
 	sendDapEvent("continued", { threadId = 1, allThreadsContinued = true })
 end
 
@@ -415,6 +446,7 @@ function M.stepOut()
 		return
 	end
 	send(protocol.createStepOut())
+	clearStoppedState()
 	sendDapEvent("continued", { threadId = 1, allThreadsContinued = true })
 end
 
@@ -430,7 +462,12 @@ function M.getScopes(frameId, callback)
 	session.currentStackFrameId = frameId
 
 	local requestId = nextRequestId()
+	local requestSession = session
+	local requestGeneration = session.stoppedGeneration
 	session.pendingRequests[requestId] = function(response, messageType)
+		if session ~= requestSession or session.stoppedGeneration ~= requestGeneration then
+			return
+		end
 		if messageType == protocol.MessageType.FailureResponse then
 			vim.notify("mLua debugger: scopes request failed - " .. (response.reason or "unknown"), vim.log.levels.WARN)
 			callback({ scopes = {} })
@@ -493,7 +530,12 @@ function M.getVariables(variablesReference, callback)
 	end
 
 	local requestId = nextRequestId()
+	local requestSession = session
+	local requestGeneration = session.stoppedGeneration
 	session.pendingRequests[requestId] = function(response, messageType)
+		if session ~= requestSession or session.stoppedGeneration ~= requestGeneration then
+			return
+		end
 		if messageType == protocol.MessageType.FailureResponse then
 			vim.notify(
 				"mLua debugger: variables request failed - " .. (response.reason or "unknown"),
@@ -543,9 +585,18 @@ function M.evaluate(expression, frameId, context, callback)
 
 	frameId = frameId or session.currentStackFrameId
 	context = context or ""
+	if frameId < 0 then
+		callback({ result = "", variablesReference = 0 })
+		return
+	end
 
 	local requestId = nextRequestId()
+	local requestSession = session
+	local requestGeneration = session.stoppedGeneration
 	session.pendingRequests[requestId] = function(response, messageType)
+		if session ~= requestSession or session.stoppedGeneration ~= requestGeneration then
+			return
+		end
 		if messageType == protocol.MessageType.FailureResponse then
 			callback({ result = "Error: " .. (response.reason or "unknown"), variablesReference = 0 })
 			return

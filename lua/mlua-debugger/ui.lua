@@ -24,6 +24,8 @@ local state = {
 	panels = {
 		stack = { win = nil, buf = nil },
 		variables = { win = nil, buf = nil },
+		watches = { win = nil, buf = nil },
+		environment = { win = nil, buf = nil },
 		console = { win = nil, buf = nil },
 	},
 	stopped_line = {
@@ -33,6 +35,9 @@ local state = {
 		extmark_id = nil,
 	},
 	console_lines = {},
+	current_exec_space = nil,
+	current_stack_frame_id = nil,
+	watches = {},
 	-- Variables state
 	scopes = nil,
 	expanded_references = {}, -- Set of variablesReference -> boolean
@@ -57,7 +62,19 @@ local highlights = {
 -- Forward declarations
 local render_variables
 local render_stack_trace
+local render_watches
+local render_environment
 local render_console
+local refresh_watches
+
+local function clear_watch_results()
+	for _, watch in ipairs(state.watches) do
+		watch.value = nil
+		watch.type = nil
+		watch.error = nil
+		watch.variablesReference = nil
+	end
+end
 
 ---Setup highlight groups
 local function setup_highlights()
@@ -148,6 +165,24 @@ local function setup_debug_keymaps(buf)
 	vim.keymap.set("n", "<S-F11>", function() adapter.stepOut() end, opts)
 end
 
+---Apply common window options to a debugger panel
+---@param win number
+---@param opts table|nil
+local function configure_panel_window(win, opts)
+	opts = opts or {}
+	api.nvim_win_set_option(win, "number", false)
+	api.nvim_win_set_option(win, "relativenumber", false)
+	api.nvim_win_set_option(win, "signcolumn", "no")
+	api.nvim_win_set_option(win, "wrap", false)
+	api.nvim_win_set_option(win, "cursorline", true)
+	if opts.winfixwidth then
+		api.nvim_win_set_option(win, "winfixwidth", true)
+	end
+	if opts.winfixheight then
+		api.nvim_win_set_option(win, "winfixheight", true)
+	end
+end
+
 ---Create a buffer for a panel
 ---@param name string
 ---@return number
@@ -203,15 +238,61 @@ local function open_panel_window(panel_name, split_cmd)
 	api.nvim_win_set_buf(panel.win, panel.buf)
 
 	-- Set window options
-	api.nvim_win_set_option(panel.win, "number", false)
-	api.nvim_win_set_option(panel.win, "relativenumber", false)
-	api.nvim_win_set_option(panel.win, "signcolumn", "no")
-	api.nvim_win_set_option(panel.win, "wrap", false)
-	api.nvim_win_set_option(panel.win, "cursorline", true)
-	api.nvim_win_set_option(panel.win, "winfixwidth", true)
-	api.nvim_win_set_option(panel.win, "winfixheight", true)
+	configure_panel_window(panel.win, { winfixwidth = true, winfixheight = true })
 
 	return panel.win
+end
+
+---Render watches panel
+render_watches = function()
+	local panel = state.panels.watches
+	if not panel.buf or not api.nvim_buf_is_valid(panel.buf) then
+		return
+	end
+
+	local lines = { "╭─ Watches ─╮", "" }
+	if #state.watches == 0 then
+		table.insert(lines, "  (no watches)")
+		table.insert(lines, "  :MluaDebug watchadd <expr>")
+	else
+		for i, watch in ipairs(state.watches) do
+			local value = watch.value or "(not evaluated)"
+			if watch.error then
+				value = "Error: " .. watch.error
+			end
+			local type_str = watch.type and watch.type ~= "" and string.format(" : %s", watch.type) or ""
+			table.insert(lines, string.format("  %d. %s%s = %s", i, watch.expression, type_str, value))
+		end
+	end
+	table.insert(lines, "")
+	table.insert(lines, "╰───────────╯")
+
+	set_buffer_lines(panel.buf, lines)
+	api.nvim_buf_clear_namespace(panel.buf, state.stopped_line.ns_id, 0, -1)
+	api.nvim_buf_add_highlight(panel.buf, state.stopped_line.ns_id, highlights.panel_title, 0, 0, -1)
+end
+
+---Render environment panel
+render_environment = function()
+	local panel = state.panels.environment
+	if not panel.buf or not api.nvim_buf_is_valid(panel.buf) then
+		return
+	end
+
+	local exec_space = state.current_exec_space
+	if not exec_space or exec_space == "" then
+		exec_space = "(not set)"
+	end
+
+	local lines = {
+		"╭─ Environment ─╮",
+		string.format("  ExecSpace = %s", exec_space),
+		"╰───────────────╯",
+	}
+
+	set_buffer_lines(panel.buf, lines)
+	api.nvim_buf_clear_namespace(panel.buf, state.stopped_line.ns_id, 0, -1)
+	api.nvim_buf_add_highlight(panel.buf, state.stopped_line.ns_id, highlights.panel_title, 0, 0, -1)
 end
 
 ---Close a panel window
@@ -440,6 +521,41 @@ local console_winbar = table.concat({
 	"%X",
 }, "")
 
+---Refresh watch expressions against the current stack frame
+---@param frame_id number|nil
+refresh_watches = function(frame_id)
+	frame_id = frame_id or state.current_stack_frame_id
+	if #state.watches == 0 then
+		render_watches()
+		return
+	end
+
+	if not frame_id or frame_id < 0 then
+		render_watches()
+		return
+	end
+
+	for _, watch in ipairs(state.watches) do
+		watch.value = nil
+		watch.type = nil
+		watch.error = nil
+		adapter.evaluate(watch.expression, frame_id, "watch", function(result)
+			vim.schedule(function()
+				if result and result.result and not result.result:match("^Error:") then
+					watch.value = result.result
+					watch.type = result.type
+					watch.variablesReference = result.variablesReference
+				else
+					watch.error = result and result.result or "unknown"
+				end
+				render_watches()
+			end)
+		end)
+	end
+
+	render_watches()
+end
+
 ---Render console panel with clickable buttons
 render_console = function()
 	local panel = state.panels.console
@@ -644,13 +760,16 @@ end
 ---  |   Console        |   Stack Trace    |
 ---  +------------------+------------------+
 function M.open()
+	if M.is_open() then
+		return
+	end
+
 	local cur_win = api.nvim_get_current_win()
-	local total_width = vim.o.columns
-	local total_height = vim.o.lines
 
 	-- Calculate dimensions
 	local side_width = M.config.width
 	local bottom_height = M.config.height
+	local environment_height = 3
 
 	-- Open Variables panel on the right side of main editor
 	vim.cmd("botright " .. side_width .. "vsplit")
@@ -659,27 +778,34 @@ function M.open()
 		state.panels.variables.buf = create_panel_buffer("variables")
 	end
 	api.nvim_win_set_buf(state.panels.variables.win, state.panels.variables.buf)
-	api.nvim_win_set_option(state.panels.variables.win, "number", false)
-	api.nvim_win_set_option(state.panels.variables.win, "relativenumber", false)
-	api.nvim_win_set_option(state.panels.variables.win, "signcolumn", "no")
-	api.nvim_win_set_option(state.panels.variables.win, "winfixwidth", true)
-	api.nvim_win_set_option(state.panels.variables.win, "wrap", false)
-	api.nvim_win_set_option(state.panels.variables.win, "cursorline", true)
+	configure_panel_window(state.panels.variables.win, { winfixwidth = true })
 
-	-- Split below variables for stack trace (same width as variables)
+	-- Split below variables for watches (same width as variables)
+	vim.cmd("belowright " .. bottom_height .. "split")
+	state.panels.watches.win = api.nvim_get_current_win()
+	if not state.panels.watches.buf or not api.nvim_buf_is_valid(state.panels.watches.buf) then
+		state.panels.watches.buf = create_panel_buffer("watches")
+	end
+	api.nvim_win_set_buf(state.panels.watches.win, state.panels.watches.buf)
+	configure_panel_window(state.panels.watches.win, { winfixwidth = true, winfixheight = true })
+
+	-- Split below watches for the Environment view from the VS Code extension
+	vim.cmd("belowright " .. environment_height .. "split")
+	state.panels.environment.win = api.nvim_get_current_win()
+	if not state.panels.environment.buf or not api.nvim_buf_is_valid(state.panels.environment.buf) then
+		state.panels.environment.buf = create_panel_buffer("environment")
+	end
+	api.nvim_win_set_buf(state.panels.environment.win, state.panels.environment.buf)
+	configure_panel_window(state.panels.environment.win, { winfixwidth = true, winfixheight = true })
+
+	-- Split below environment for stack trace (same width as variables)
 	vim.cmd("belowright " .. bottom_height .. "split")
 	state.panels.stack.win = api.nvim_get_current_win()
 	if not state.panels.stack.buf or not api.nvim_buf_is_valid(state.panels.stack.buf) then
 		state.panels.stack.buf = create_panel_buffer("stack")
 	end
 	api.nvim_win_set_buf(state.panels.stack.win, state.panels.stack.buf)
-	api.nvim_win_set_option(state.panels.stack.win, "number", false)
-	api.nvim_win_set_option(state.panels.stack.win, "relativenumber", false)
-	api.nvim_win_set_option(state.panels.stack.win, "signcolumn", "no")
-	api.nvim_win_set_option(state.panels.stack.win, "winfixwidth", true)
-	api.nvim_win_set_option(state.panels.stack.win, "winfixheight", true)
-	api.nvim_win_set_option(state.panels.stack.win, "wrap", false)
-	api.nvim_win_set_option(state.panels.stack.win, "cursorline", true)
+	configure_panel_window(state.panels.stack.win, { winfixwidth = true, winfixheight = true })
 
 	-- Go back to main code window and open console at bottom (same width as code)
 	api.nvim_set_current_win(cur_win)
@@ -689,12 +815,7 @@ function M.open()
 		state.panels.console.buf = create_panel_buffer("console")
 	end
 	api.nvim_win_set_buf(state.panels.console.win, state.panels.console.buf)
-	api.nvim_win_set_option(state.panels.console.win, "number", false)
-	api.nvim_win_set_option(state.panels.console.win, "relativenumber", false)
-	api.nvim_win_set_option(state.panels.console.win, "signcolumn", "no")
-	api.nvim_win_set_option(state.panels.console.win, "winfixheight", true)
-	api.nvim_win_set_option(state.panels.console.win, "wrap", false)
-	api.nvim_win_set_option(state.panels.console.win, "cursorline", true)
+	configure_panel_window(state.panels.console.win, { winfixheight = true })
 	-- Set clickable winbar for fixed button row at top
 	api.nvim_win_set_option(state.panels.console.win, "winbar", console_winbar)
 
@@ -704,6 +825,8 @@ function M.open()
 	-- Initial render
 	render_stack_trace()
 	render_variables()
+	render_watches()
+	render_environment()
 	render_console()
 end
 
@@ -712,6 +835,8 @@ function M.close()
 	M.clear_stopped_line()
 	close_panel_window("stack")
 	close_panel_window("variables")
+	close_panel_window("watches")
+	close_panel_window("environment")
 	close_panel_window("console")
 end
 
@@ -743,18 +868,32 @@ function M.on_event(event, body)
 		-- Clear stopped line when execution continues
 		vim.schedule(function()
 			M.clear_stopped_line()
+			state.current_exec_space = nil
+			state.current_stack_frame_id = nil
+			state.scopes = nil
+			state.expanded_references = {}
+			clear_watch_results()
+			render_stack_trace()
+			render_variables()
+			render_watches()
+			render_environment()
 		end)
 	elseif event == "stopped" then
 		-- Get stack trace and update panels
 		local trace = adapter.getStackTrace()
+		state.current_exec_space = trace.execSpace
+		state.current_stack_frame_id = nil
 		render_stack_trace()
+		render_environment()
 
 		-- Highlight stopped line
 		if trace.totalFrames > 0 then
 			local top_frame = trace.stackFrames[1]
+			state.current_stack_frame_id = top_frame.id
 			if top_frame.source and top_frame.source.path then
 				highlight_stopped_line(top_frame.source.path, top_frame.line)
 			end
+			refresh_watches(top_frame.id)
 
 			-- Fetch and display scopes/variables
 			adapter.getScopes(top_frame.id, function(result)
@@ -799,10 +938,15 @@ function M.on_event(event, body)
 	elseif event == "terminated" then
 		vim.schedule(function()
 			M.clear_stopped_line()
+			state.current_exec_space = nil
+			state.current_stack_frame_id = nil
+			clear_watch_results()
 			render_stack_trace()
+			render_environment()
 			state.scopes = nil
 			state.expanded_references = {}
 			render_variables()
+			render_watches()
 			M.log("info", "Debug session terminated")
 		end)
 	end
@@ -837,6 +981,46 @@ end
 function M.clear_console()
 	state.console_lines = {}
 	render_console()
+end
+
+---Add a watch expression
+---@param expression string
+function M.add_watch(expression)
+	if not expression or expression == "" then
+		vim.notify("Usage: :MluaDebug watchadd <expression>", vim.log.levels.WARN)
+		return
+	end
+
+	table.insert(state.watches, {
+		expression = expression,
+	})
+	refresh_watches(nil)
+	M.log("info", "Watch added: " .. expression)
+end
+
+---Remove a watch expression by one-based index
+---@param index number
+function M.remove_watch(index)
+	if not index or index < 1 or index > #state.watches then
+		vim.notify("Usage: :MluaDebug watchremove <index>", vim.log.levels.WARN)
+		return
+	end
+
+	local removed = table.remove(state.watches, index)
+	render_watches()
+	M.log("info", "Watch removed: " .. removed.expression)
+end
+
+---Clear all watch expressions
+function M.clear_watches()
+	state.watches = {}
+	render_watches()
+	M.log("info", "Watches cleared")
+end
+
+---Refresh all watch expressions
+function M.refresh_watches()
+	refresh_watches(nil)
 end
 
 ---Setup the UI module

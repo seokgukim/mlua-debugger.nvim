@@ -39,6 +39,9 @@ M.HEADER_SIZE = 5
 
 ---@class Breakpoint
 ---@field line number
+---@field condition string|nil
+---@field hitCondition string|nil
+---@field logMessage string|nil
 
 ---@class Variable
 ---@field name string
@@ -196,27 +199,64 @@ end
 
 ---Create SetBreakpoints message
 ---@param filePath string
----@param lines number[]
+---@param breakpoints (number|Breakpoint)[]
 ---@return string
-function M.createSetBreakpoints(filePath, lines)
+function M.createSetBreakpoints(filePath, breakpoints)
 	local filePathBytes = filePath
 	local filePathLength = #filePathBytes
+	local normalizedBreakpoints = {}
+	local breakpointsLength = 0
+
+	for _, breakpoint in ipairs(breakpoints) do
+		local normalized
+		if type(breakpoint) == "table" then
+			normalized = {
+				line = breakpoint.line,
+				condition = breakpoint.condition or "",
+				hitCondition = breakpoint.hitCondition or "",
+				logMessage = breakpoint.logMessage or "",
+			}
+		else
+			normalized = {
+				line = breakpoint,
+				condition = "",
+				hitCondition = "",
+				logMessage = "",
+			}
+		end
+
+		table.insert(normalizedBreakpoints, normalized)
+		breakpointsLength = breakpointsLength
+			+ 4 -- line
+			+ 4
+			+ #normalized.condition
+			+ 4
+			+ #normalized.hitCondition
+			+ 4
+			+ #normalized.logMessage
+	end
 
 	-- Calculate total length
 	local totalLength = M.HEADER_SIZE -- header
 		+ 4 -- filePathLength
 		+ filePathLength -- filePath
 		+ 4 -- breakpointCount
-		+ (#lines * 4) -- breakpoints (each is 4 bytes for line number)
+		+ breakpointsLength -- breakpoints
 
 	local buf = Buffer.new(totalLength)
 	Buffer.writeInt8(buf, M.MessageType.SetBreakpoints)
 	Buffer.writeInt32LE(buf, totalLength)
 	Buffer.writeInt32LE(buf, filePathLength)
 	Buffer.writeString(buf, filePathBytes)
-	Buffer.writeInt32LE(buf, #lines)
-	for _, line in ipairs(lines) do
-		Buffer.writeInt32LE(buf, line)
+	Buffer.writeInt32LE(buf, #normalizedBreakpoints)
+	for _, breakpoint in ipairs(normalizedBreakpoints) do
+		Buffer.writeInt32LE(buf, breakpoint.line)
+		Buffer.writeInt32LE(buf, #breakpoint.condition)
+		Buffer.writeString(buf, breakpoint.condition)
+		Buffer.writeInt32LE(buf, #breakpoint.hitCondition)
+		Buffer.writeString(buf, breakpoint.hitCondition)
+		Buffer.writeInt32LE(buf, #breakpoint.logMessage)
+		Buffer.writeString(buf, breakpoint.logMessage)
 	end
 
 	return buf.data
