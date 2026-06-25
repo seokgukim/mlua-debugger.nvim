@@ -6,6 +6,7 @@ local M = {}
 ---@class MluaDebuggerKeymaps
 ---@field continue string|false Continue execution (default: "<F5>")
 ---@field toggle_breakpoint string|false Toggle breakpoint (default: "<F9>")
+---@field hover string|false Evaluate expression under cursor (default: "<leader>dh")
 ---@field step_over string|false Step over (default: "<F10>")
 ---@field step_into string|false Step into (default: "<F11>")
 ---@field step_out string|false Step out (default: "<S-F11>")
@@ -40,6 +41,7 @@ local default_config = {
 	keymaps = {
 		continue = "<F5>",
 		toggle_breakpoint = "<F9>",
+		hover = "<leader>dh",
 		step_over = "<F10>",
 		step_into = "<F11>",
 		step_out = "<S-F11>",
@@ -67,6 +69,55 @@ local ui = require("mlua-debugger.ui")
 -- Breakpoints tracked per file
 local tracked_breakpoints = {}
 
+local function get_breakpoint_line(breakpoint)
+	if type(breakpoint) == "table" then
+		return breakpoint.line
+	end
+	return breakpoint
+end
+
+local function normalize_breakpoint(line, opts)
+	opts = opts or {}
+	return {
+		line = line,
+		condition = opts.condition or "",
+		hitCondition = opts.hitCondition or "",
+		logMessage = opts.logMessage or "",
+	}
+end
+
+local function breakpoint_sign_name(breakpoint)
+	if type(breakpoint) == "table" then
+		if breakpoint.logMessage and breakpoint.logMessage ~= "" then
+			return "MluaLogpoint"
+		end
+		if (breakpoint.condition and breakpoint.condition ~= "") or (breakpoint.hitCondition and breakpoint.hitCondition ~= "") then
+			return "MluaConditionalBreakpoint"
+		end
+	end
+	return "MluaBreakpoint"
+end
+
+local function place_breakpoint_sign(bufnr, breakpoint)
+	local line = get_breakpoint_line(breakpoint)
+	vim.fn.sign_unplace("mlua_breakpoints", { buffer = bufnr, id = line })
+	vim.fn.sign_place(line, "mlua_breakpoints", breakpoint_sign_name(breakpoint), bufnr, { lnum = line, priority = 10 })
+end
+
+local function find_breakpoint(filePath, line)
+	if not tracked_breakpoints[filePath] then
+		return nil
+	end
+
+	for i, breakpoint in ipairs(tracked_breakpoints[filePath]) do
+		if get_breakpoint_line(breakpoint) == line then
+			return i, breakpoint
+		end
+	end
+
+	return nil
+end
+
 ---Setup mLua debugger
 ---@param opts MluaDebuggerConfig?
 function M.setup(opts)
@@ -80,6 +131,8 @@ function M.setup(opts)
 
 	-- Set up sign column for breakpoints
 	vim.fn.sign_define("MluaBreakpoint", { text = "●", texthl = "DiagnosticError", linehl = "", numhl = "" })
+	vim.fn.sign_define("MluaConditionalBreakpoint", { text = "◆", texthl = "DiagnosticWarn", linehl = "", numhl = "" })
+	vim.fn.sign_define("MluaLogpoint", { text = "◇", texthl = "DiagnosticInfo", linehl = "", numhl = "" })
 	vim.fn.sign_define("MluaBreakpointDisabled", { text = "○", texthl = "DiagnosticHint", linehl = "", numhl = "" })
 
 	-- Subcommand handlers for :Mlua debug <command>
@@ -118,6 +171,27 @@ function M.setup(opts)
 			fn = function() M.toggleBreakpoint() end,
 			desc = "Toggle breakpoint at cursor",
 		},
+		conditionalbreakpoint = {
+			fn = function(args)
+				local condition = table.concat(args, " ")
+				M.setConditionalBreakpoint(condition)
+			end,
+			desc = "Set conditional breakpoint at cursor",
+		},
+		hitbreakpoint = {
+			fn = function(args)
+				local hit_condition = table.concat(args, " ")
+				M.setHitConditionBreakpoint(hit_condition)
+			end,
+			desc = "Set hit-condition breakpoint at cursor",
+		},
+		logpoint = {
+			fn = function(args)
+				local message = table.concat(args, " ")
+				M.setLogpoint(message)
+			end,
+			desc = "Set logpoint at cursor",
+		},
 		clearbreakpoints = {
 			fn = function() M.clearBreakpoints() end,
 			desc = "Clear all breakpoints",
@@ -149,6 +223,40 @@ function M.setup(opts)
 				end)
 			end,
 			desc = "Evaluate expression",
+		},
+		hover = {
+			fn = function(args)
+				local expr = table.concat(args, " ")
+				if expr == "" then
+					expr = vim.fn.expand("<cexpr>")
+				end
+				M.evaluateHover(expr)
+			end,
+			desc = "Evaluate expression or word under cursor",
+		},
+		watchadd = {
+			fn = function(args)
+				ui.add_watch(table.concat(args, " "))
+			end,
+			desc = "Add watch expression",
+		},
+		watchremove = {
+			fn = function(args)
+				ui.remove_watch(tonumber(args[1]))
+			end,
+			desc = "Remove watch expression by index",
+		},
+		watchclear = {
+			fn = function()
+				ui.clear_watches()
+			end,
+			desc = "Clear watch expressions",
+		},
+		watchrefresh = {
+			fn = function()
+				ui.refresh_watches()
+			end,
+			desc = "Refresh watch expressions",
 		},
 		uiopen = {
 			fn = function() ui.open() end,
@@ -241,6 +349,12 @@ function M.setup(opts)
 		create_deprecated_alias("MluaDebugStepInto", "stepinto", function() adapter.stepIn() end)
 		create_deprecated_alias("MluaDebugStepOut", "stepout", function() adapter.stepOut() end)
 		create_deprecated_alias("MluaDebugToggleBreakpoint", "breakpoint", function() M.toggleBreakpoint() end)
+		create_deprecated_alias("MluaDebugConditionalBreakpoint", "conditionalbreakpoint", function(args)
+			M.setConditionalBreakpoint(args.args)
+		end)
+		create_deprecated_alias("MluaDebugLogpoint", "logpoint", function(args)
+			M.setLogpoint(args.args)
+		end)
 		create_deprecated_alias("MluaDebugClearBreakpoints", "clearbreakpoints", function() M.clearBreakpoints() end)
 		create_deprecated_alias("MluaDebugStackTrace", "stack", function()
 			subcommands.stack.fn()
@@ -273,6 +387,7 @@ function M.setup(opts)
 				-- Debugging keymaps (only for mlua buffers) - use new :MluaDebug commands
 				set_keymap(km.continue, "<cmd>MluaDebug continue<cr>", "Continue")
 				set_keymap(km.toggle_breakpoint, "<cmd>MluaDebug breakpoint<cr>", "Toggle breakpoint")
+				set_keymap(km.hover, "<cmd>MluaDebug hover<cr>", "Debug: Hover evaluate")
 				set_keymap(km.step_over, "<cmd>MluaDebug stepover<cr>", "Step over")
 				set_keymap(km.step_into, "<cmd>MluaDebug stepinto<cr>", "Step into")
 				set_keymap(km.step_out, "<cmd>MluaDebug stepout<cr>", "Step out")
@@ -353,14 +468,7 @@ function M.toggleBreakpoint()
 		tracked_breakpoints[filePath] = {}
 	end
 
-	-- Check if breakpoint exists at this line
-	local found_idx = nil
-	for i, bp_line in ipairs(tracked_breakpoints[filePath]) do
-		if bp_line == line then
-			found_idx = i
-			break
-		end
-	end
+	local found_idx = find_breakpoint(filePath, line)
 
 	if found_idx then
 		-- Remove breakpoint
@@ -368,14 +476,90 @@ function M.toggleBreakpoint()
 		vim.fn.sign_unplace("mlua_breakpoints", { buffer = bufnr, id = line })
 	else
 		-- Add breakpoint
-		table.insert(tracked_breakpoints[filePath], line)
-		vim.fn.sign_place(line, "mlua_breakpoints", "MluaBreakpoint", bufnr, { lnum = line, priority = 10 })
+		local breakpoint = normalize_breakpoint(line)
+		table.insert(tracked_breakpoints[filePath], breakpoint)
+		place_breakpoint_sign(bufnr, breakpoint)
 	end
 
 	-- Send updated breakpoints to server if connected
 	if adapter.isConnected() then
 		adapter.setBreakpoints(filePath, tracked_breakpoints[filePath])
 	end
+end
+
+---Set or update a breakpoint at the current cursor position
+---@param opts table|nil
+function M.setBreakpoint(opts)
+	opts = opts or {}
+	local bufnr = vim.api.nvim_get_current_buf()
+	local filePath = vim.api.nvim_buf_get_name(bufnr)
+	local line = vim.api.nvim_win_get_cursor(0)[1]
+
+	if not tracked_breakpoints[filePath] then
+		tracked_breakpoints[filePath] = {}
+	end
+
+	local breakpoint = normalize_breakpoint(line, opts)
+	local found_idx = find_breakpoint(filePath, line)
+	if found_idx then
+		tracked_breakpoints[filePath][found_idx] = breakpoint
+	else
+		table.insert(tracked_breakpoints[filePath], breakpoint)
+	end
+
+	place_breakpoint_sign(bufnr, breakpoint)
+	if adapter.isConnected() then
+		adapter.setBreakpoints(filePath, tracked_breakpoints[filePath])
+	end
+end
+
+---Set a conditional breakpoint at the current cursor position
+---@param condition string
+function M.setConditionalBreakpoint(condition)
+	if not condition or condition == "" then
+		vim.notify("Usage: :MluaDebug conditionalbreakpoint <condition>", vim.log.levels.WARN)
+		return
+	end
+	M.setBreakpoint({ condition = condition })
+end
+
+---Set a hit-condition breakpoint at the current cursor position
+---@param hitCondition string
+function M.setHitConditionBreakpoint(hitCondition)
+	if not hitCondition or hitCondition == "" then
+		vim.notify("Usage: :MluaDebug hitbreakpoint <hitCondition>", vim.log.levels.WARN)
+		return
+	end
+	M.setBreakpoint({ hitCondition = hitCondition })
+end
+
+---Set a logpoint at the current cursor position
+---@param logMessage string
+function M.setLogpoint(logMessage)
+	if not logMessage or logMessage == "" then
+		vim.notify("Usage: :MluaDebug logpoint <message>", vim.log.levels.WARN)
+		return
+	end
+	M.setBreakpoint({ logMessage = logMessage })
+end
+
+---Evaluate an expression as a hover-style request
+---@param expression string
+function M.evaluateHover(expression)
+	if not expression or expression == "" then
+		vim.notify("No expression under cursor", vim.log.levels.WARN)
+		return
+	end
+	local trace = adapter.getStackTrace()
+	if trace.totalFrames == 0 then
+		vim.notify("No stopped stack frame available", vim.log.levels.WARN)
+		return
+	end
+	adapter.evaluate(expression, nil, "hover", function(result)
+		vim.schedule(function()
+			vim.notify(string.format("%s = %s (%s)", expression, result.result or "", result.type or "unknown"))
+		end)
+	end)
 end
 
 ---Clear all breakpoints
@@ -399,6 +583,18 @@ end
 ---@param filePath string
 ---@return number[]
 function M.getBreakpoints(filePath)
+	local breakpoints = tracked_breakpoints[filePath] or {}
+	local lines = {}
+	for _, breakpoint in ipairs(breakpoints) do
+		table.insert(lines, get_breakpoint_line(breakpoint))
+	end
+	return lines
+end
+
+---Get breakpoint metadata for a file
+---@param filePath string
+---@return Breakpoint[]
+function M.getBreakpointDetails(filePath)
 	return tracked_breakpoints[filePath] or {}
 end
 

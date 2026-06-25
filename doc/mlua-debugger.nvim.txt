@@ -49,9 +49,20 @@ The plugin provides a unified :MluaDebug <subcommand> pattern.
     stepinto          Step into function call
     stepout           Step out of current function
     breakpoint        Toggle breakpoint at cursor
+    conditionalbreakpoint {condition}
+                      Set conditional breakpoint at cursor
+    hitbreakpoint {hitCondition}
+                      Set hit-condition breakpoint at cursor
+    logpoint {message}
+                      Set logpoint at cursor
     clearbreakpoints  Clear all breakpoints
     stack             Show current stack trace
     eval {expr}       Evaluate an expression
+    hover [{expr}]    Evaluate expression or word under cursor
+    watchadd {expr}   Add watch expression
+    watchremove {n}   Remove watch expression by index
+    watchclear        Clear watch expressions
+    watchrefresh      Refresh watch expressions
     uiopen            Open debug UI panels
     uiclose           Close debug UI panels
     uitoggle          Toggle debug UI panels
@@ -110,6 +121,7 @@ The following keymaps are automatically set for mlua filetype buffers:
 
     <F5>        Continue
     <F9>        Toggle breakpoint
+    <leader>dh  Evaluate expression under cursor
     <F10>       Step over
     <F11>       Step into
     <S-F11>     Step out
@@ -157,7 +169,11 @@ mlua-debugger.clearBreakpoints()           *mlua-debugger.clearBreakpoints()*
     Clear all breakpoints.
 
 mlua-debugger.getBreakpoints({filePath})   *mlua-debugger.getBreakpoints()*
-    Get breakpoints for a file.
+    Get breakpoint line numbers for a file.
+
+mlua-debugger.getBreakpointDetails({filePath}) *mlua-debugger.getBreakpointDetails()*
+    Get breakpoint metadata for a file, including condition, hitCondition, and
+    logMessage fields.
 
 mlua-debugger.getStackTrace()                 *mlua-debugger.getStackTrace()*
     Get current stack trace.

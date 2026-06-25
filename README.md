@@ -48,6 +48,7 @@ require("mlua-debugger").setup({
   keymaps = {         -- Set to false to disable all keymaps
     continue = "<F5>",
     toggle_breakpoint = "<F9>",
+    hover = "<leader>dh",
     step_over = "<F10>",
     step_into = "<F11>",
     step_out = "<S-F11>",
@@ -103,9 +104,17 @@ The plugin provides a unified `:MluaDebug <subcommand>` pattern:
 | `:MluaDebug stepinto` | Step into |
 | `:MluaDebug stepout` | Step out |
 | `:MluaDebug breakpoint` | Toggle breakpoint at cursor |
+| `:MluaDebug conditionalbreakpoint <condition>` | Set conditional breakpoint at cursor |
+| `:MluaDebug hitbreakpoint <hitCondition>` | Set hit-condition breakpoint at cursor |
+| `:MluaDebug logpoint <message>` | Set logpoint at cursor |
 | `:MluaDebug clearbreakpoints` | Clear all breakpoints |
 | `:MluaDebug stack` | Show stack trace |
 | `:MluaDebug eval <expr>` | Evaluate expression |
+| `:MluaDebug hover [expr]` | Evaluate expression or word under cursor |
+| `:MluaDebug watchadd <expr>` | Add watch expression |
+| `:MluaDebug watchremove <index>` | Remove watch expression |
+| `:MluaDebug watchclear` | Clear watch expressions |
+| `:MluaDebug watchrefresh` | Refresh watch expressions |
 | `:MluaDebug uiopen` | Open debug UI panels |
 | `:MluaDebug uiclose` | Close debug UI panels |
 | `:MluaDebug uitoggle` | Toggle debug UI panels |
@@ -138,6 +147,7 @@ The old command style is still supported but deprecated. A warning will be shown
 |-----|-------------|
 | `<F5>` | Continue |
 | `<F9>` | Toggle breakpoint |
+| `<leader>dh` | Evaluate expression under cursor |
 | `<F10>` | Step over |
 | `<F11>` | Step into |
 | `<S-F11>` | Step out |
